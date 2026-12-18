@@ -16,9 +16,14 @@ struct AqlRank {
     int key=-1;
     rad::RadTape draft_tape=nullptr;
     int draft_key=-1;
-    rad::RadTape verify_tapes[16]{};
-    int verify_keys[16]={-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1,-1};
+    // Independent lookup slots avoid recapturing the ordinary neural tape
+    // when both paths verify the same number of rows in one position bucket.
+    // 4 buckets × 7 tape kinds × 16 widths, plus legacy slots. Lazy capture.
+    rad::RadTape verify_tapes[32+4*7*16]{};
+    int verify_keys[32+4*7*16]{};
+    bool resident=false;
     void open(int device) {
+        for(auto& k:verify_keys) k=-1;
         id=device;
         rad_check(rad_dev_set(id));
         rad_dev_chain_infer(1);

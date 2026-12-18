@@ -3,7 +3,9 @@
 #include <coroutine>
 #ifdef NEMO_AQL
 #include "draft.h"
+#include "prompt_mv.h"
 #include "verify.h"
+#include "prompt_gdp.h"
 #include "verify_dsa.h"
 #include "confidence.h"
 #endif
@@ -80,7 +82,7 @@ struct GpuModel::Impl {
         for(int i=0;i<4;i++) ranks[i].load(i,w,cuts[i],cuts[i+1]);
 #endif
     }
-    Vec step(int token,bool logits,bool greedy=false,int steps=1,int draft_pos=-1,const int* candidates=nullptr,int m=1,bool fused=false) {
+    Vec step(int token,bool logits,bool greedy=false,int steps=1,int draft_pos=-1,const int* candidates=nullptr,int m=1,bool fused=false,bool lookup_cache=false) {
 #ifdef NEMO_AQL
         const bool verifying=candidates!=nullptr;
         const bool drafting=draft_pos>=0;
@@ -155,7 +157,7 @@ struct GpuModel::Impl {
 #include "draft.inc"
                         if(rank.draft_matrix) gemv.head.launch(rank.draft_matrix,b->target,b->logits,rank.draft_rows);
                         else mv("output",b->target,b->logits,D,262144,1);
-                        launch_confidence(b,i,rank.aql.inbox,ranks[1-i].aql.inbox,rank.draft_rows);
+                        launch_confidence(b,i,rank.aql.inbox,ranks[1-i].aql.inbox,rank.draft_rows,rank.draft_map);
                         NEMO_LAUNCH(draft_link,1,32,b,t);
                     }
                 }
@@ -323,7 +325,7 @@ struct GpuModel::Impl {
                 check(hipGetLastError());
 #ifdef NEMO_AQL
                 if(greedy && drafting) {
-                    launch_confidence(b,i,rank.aql.inbox,ranks[1-i].aql.inbox,rank.draft_rows);
+                    launch_confidence(b,i,rank.aql.inbox,ranks[1-i].aql.inbox,rank.draft_rows,rank.draft_map);
                 } else if(greedy) {
                     NEMO_LAUNCH(greedy_local,128,256,b->logits,b->scores,i);
                     NEMO_LAUNCH(exchange_greedy_global,1,256,b->scores,i,rank.aql.inbox,
@@ -349,7 +351,7 @@ struct GpuModel::Impl {
         // The tape contains only kernel dispatches. Per-step data is in stable VRAM,
         // never captured by value. Geometry changes on 256-position boundaries.
         int args[]={token,pos};
-        int key=8*(pos/256)+int(logits)+2*int(greedy)+4*int(fused);
+        int key=16*(pos/256)+8*int(lookup_cache)+int(logits)+2*int(greedy)+4*int(fused);
         if(fused) {
             if(!greedy || !verifying || !pos || !(pos%256) || m<2 || m>ranks[0].max_rows || pos+m>capacity || (pos+m-1)/256!=pos/256 || ranks[0].int8_head)
                 throw std::invalid_argument("invalid fused MTP span");
@@ -361,7 +363,7 @@ struct GpuModel::Impl {
             }
         } else if(verifying) {
             if(m<2 || m>ranks[0].max_rows || pos+m>capacity || (pos+m-1)/256!=pos/256) throw std::invalid_argument("invalid verify span");
-            host.resize(m*(greedy?2:262144));
+            if(logits) host.resize(m*(greedy?2:262144));
             int pairs[32];
             for(int t=0;t<m;t++) {
                 if(candidates[t]<0 || candidates[t]>=262144) throw std::invalid_argument("invalid verify token");
@@ -386,8 +388,11 @@ struct GpuModel::Impl {
             // Slot zero is unused by multi-row verification; keep cache-fill
             // drafts there so an all-accepted step never evicts the proposal tape.
             const bool extra=verifying || (drafting && !logits);
-            auto& tape=extra?ctx.verify_tapes[m-1]:drafting?ctx.draft_tape:ctx.tape;
-            auto& cached=extra?ctx.verify_keys[m-1]:drafting?ctx.draft_key:ctx.key;
+            const bool multi=ctx.resident && pos<1024;
+            const int kind=verifying?(lookup_cache?0:fused?1:logits?2:3):drafting?(logits?4:5):6;
+            const int slot=multi?32+((pos/256)*7+kind)*16+m-1:m-1+(lookup_cache?16:0);
+            auto& tape=(multi||extra)?ctx.verify_tapes[slot]:drafting?ctx.draft_tape:ctx.tape;
+            auto& cached=(multi||extra)?ctx.verify_keys[slot]:drafting?ctx.draft_key:ctx.key;
             if(cached==key) {
                 rad_check(rad::tape_play(tape,0,rad::tape_len(tape)));
             } else {
@@ -423,6 +428,7 @@ struct GpuModel::Impl {
             rad_check(rad_dev_set(i));
             rad_check(rad_stream_sync(ranks[i].aql.stream));
             if(verifying) {
+                if(!logits) continue;
                 if(greedy) {
                     if(!i) check(hipMemcpy(host.data(),ranks[i].b->peer,host.size()*sizeof(float),hipMemcpyDeviceToHost));
                 } else for(int t=0;t<m;t++) {
@@ -453,6 +459,45 @@ Vec GpuModel::step(int token,bool logits){
     return impl->step(token,logits);
 }
 #ifdef NEMO_AQL
+void GpuModel::prefill(const std::vector<int>& prompt) {
+    // Leave the final prompt token to the normal first decode step. The first
+    // token has no previous target activation for the shifted MTP cache.
+    if(prompt.empty() || impl->pos) throw std::invalid_argument("invalid prefill");
+    const char* opt=std::getenv("NEMO_PREFILL_ROWS");
+    int width=opt?std::atoi(opt):1;
+    if(width<1 || width>16) throw std::invalid_argument("invalid prefill width");
+    if(!impl->ranks[0].mtp) width=1;
+    while(size_t(impl->pos)+1<prompt.size()) {
+        int p=impl->pos;
+        int m=std::min({width,impl->ranks[0].max_rows,int(prompt.size())-1-p,256-p%256});
+        if(p>=2048) m=std::min(m,4); // bound sparse-index tape size
+        if((!p && !std::getenv("NEMO_ALIGN_PROMPT")) || m<2) { step(prompt[p],false); continue; }
+        std::vector<int> input(prompt.begin()+p,prompt.begin()+p+m);
+        impl->step(input.front(),false,false,1,-1,input.data(),m);
+        impl->device_commit=false;
+        impl->pos+=m; // prompt_commit and shifted MTP append are in the same tape
+    }
+}
+void GpuModel::prompt_vocab(const std::vector<int>& prompt) {
+    auto& rank=impl->ranks[1];
+    if(!rank.draft_map) return;
+    if(impl->pos!=0) throw std::logic_error("prompt vocabulary after prefill");
+    constexpr int slots=512;
+    int base=2*rank.draft_rows-slots;
+    std::vector<int> tail;
+    for(int id:prompt) {
+        if(id<0 || id>=262144) throw std::invalid_argument("invalid prompt token");
+        if(id>=base && std::find(tail.begin(),tail.end(),id)==tail.end()) tail.push_back(id);
+        if(tail.size()==slots) break;
+    }
+    for(int id=base;tail.size()<slots;id++) if(std::find(tail.begin(),tail.end(),id)==tail.end()) tail.push_back(id);
+    const auto* src=reinterpret_cast<const U*>(impl->w.at("output.weight").data);
+    std::vector<U> packed(slots*D);
+    for(int i=0;i<slots;i++) std::copy_n(src+size_t(tail[i])*D,D,packed.data()+i*D);
+    rad_check(rad_dev_set(rank.id));
+    check(hipMemcpy(rank.draft_matrix+(rank.draft_rows-slots)*D,packed.data(),packed.size()*sizeof(U),hipMemcpyHostToDevice));
+    check(hipMemcpy(rank.draft_map+rank.draft_rows-slots,tail.data(),slots*sizeof(int),hipMemcpyHostToDevice));
+}
 void GpuModel::reset_sequence(const char* config) {
     if(std::string(config).starts_with("peer")) {
         std::string mode=config;
@@ -465,8 +510,14 @@ void GpuModel::reset_sequence(const char* config) {
     // increasing peer sequences; DSA entries are overwritten before first use.
     for(auto& rank:impl->ranks) {
         rad_check(rad_dev_set(rank.id));
-        rank.aql.key=rank.aql.draft_key=-1;
-        for(auto& k:rank.aql.verify_keys) k=-1;
+        // Only the resident pipe uses an immutable plan across requests.
+        bool multi=std::getenv("NEMO_BENCH_PIPE") && std::getenv("NEMO_BUCKET_CACHE") && std::string(config)=="peer3overlap";
+        bool reuse=multi && rank.aql.resident;
+        rank.aql.resident=multi;
+        if(!reuse && (!std::getenv("NEMO_BENCH_PIPE") || !std::getenv("NEMO_KEEP_TAPES"))) {
+            rank.aql.key=rank.aql.draft_key=-1;
+            for(auto& k:rank.aql.verify_keys) k=-1;
+        }
         for(int l=0;l<72;l++) if(hybrid_pattern[l]=='M')
             check(hipMemset(rank.states[l],0,sizeof(gdp_detail::State)));
         check(hipDeviceSynchronize());
@@ -485,10 +536,10 @@ Vec GpuModel::fused_greedy(int token,int depth) {
     impl->device_commit=true;
     return impl->step(token,true,true,1,-1,&token,depth+1,true);
 }
-Vec GpuModel::verify_rows(const std::vector<int>& tokens,bool full) {
+Vec GpuModel::verify_rows(const std::vector<int>& tokens,bool full,bool lookup_cache) {
     if(!impl->ranks[0].mtp || tokens.size()<2 || tokens.size()>size_t(impl->ranks[0].max_rows)) throw std::invalid_argument("invalid rows");
     impl->device_commit=!full;
-    return impl->step(tokens.front(),true,!full,1,-1,tokens.data(),int(tokens.size()));
+    return impl->step(tokens.front(),true,!full,1,-1,tokens.data(),int(tokens.size()),false,lookup_cache);
 }
 void GpuModel::commit(const std::vector<int>& tokens,int used,int drafted) {
     if(!impl->ranks[0].mtp || used<1 || used>impl->ranks[0].max_rows || used>int(tokens.size()) || impl->pos+used>impl->capacity)

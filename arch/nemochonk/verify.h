@@ -13,6 +13,10 @@ struct VerifyStates {
         return p;
     }
 };
+__device__ void prompt_commit(Scratch* original,const Scratch* rows,int m) {
+    int j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(j<D) original->target[j]=rows[m-1].x[j];
+}
 __device__ void verify_prepare(Scratch* rows,int m,VerifyStates states,const U* qc,const U* kc,
                                const U* vc,const U* log_a,const U* bias) {
     auto* src=states.base;
@@ -30,6 +34,58 @@ __device__ void verify_recur(Scratch* rows,int m,VerifyStates states,const U* no
         gdp_detail::recur_norm(dst,src,rows[t].packed_gdp+8496,rows[t].mix,norm);
         src=dst;
     }
+}
+// Record only the scalar innovations in the snapshot matrix workspace.
+// Keep the anchor untouched until the global greedy decision is available.
+__device__ void record_gdp(Scratch* rows,int m,VerifyStates states,const U* norm) {
+    using namespace gdp_detail;
+    int h=blockIdx.x, row=h*V+threadIdx.x/8, lane=threadIdx.x%8;
+    float x[K/8];
+    #pragma unroll
+    for(int i=0;i<K/8;i++) x[i]=states.base->matrix[row*K+lane+i*8];
+    for(int t=0;t<m;t++) {
+        auto* s=states.prefix(t);
+        #pragma unroll
+        for(int i=0;i<K/8;i++) x[i]*=s->alpha[h];
+        #pragma unroll
+        for(int j=0;j<N;j++) {
+            int u=h*N+j;
+            const float* key=s->x+Q+u*K+lane;
+            float pred=0;
+            #pragma unroll
+            for(int i=0;i<K/8;i++) pred+=x[i]*key[i*8];
+            float delta=s->beta[u]*(s->x[Q+Keys+u*V+row%V]-gdp_detail::sum<8>(pred));
+            if(!lane) s->matrix[u*V+row%V]=delta;
+            #pragma unroll
+            for(int i=0;i<K/8;i++) x[i]+=delta*key[i*8];
+        }
+        float y=0;
+        #pragma unroll
+        for(int i=0;i<K/8;i++) y+=x[i]*s->x[h*K+lane+i*8];
+        y=gdp_detail::sum<8>(y);
+        if(!lane) rows[t].mix[row]=y*gdp_detail::silu(rows[t].packed_gdp[8496+row]);
+        __syncthreads();
+        if(threadIdx.x<32) gdp_detail::normalize(rows[t].mix,norm);
+    }
+}
+__device__ void replay_gdp(Scratch* b,const Scratch* rows,int m,VerifyStates states) {
+    using namespace gdp_detail;
+    int used=1;
+    while(used<m && rows[used-1].peer[1]==b->verify_input[2*used]) ++used;
+    int layer=blockIdx.y, j=blockIdx.x*blockDim.x+threadIdx.x;
+    if(!layer && j<2*m) b->peer[j]=rows[j/2].peer[j%2];
+    if(!layer && j<m-1) b->peer[2*m+j]=float(b->verify_input[2*j+2]);
+    auto* a=states.base+layer;
+    if(j<3*Channels) a->history[j/Channels][j%Channels]=states.prefix(used-1)[layer].history[j/Channels][j%Channels];
+    int h=j/(V*K), v=(j/K)%V;
+    float x=a->matrix[j];
+    for(int t=0;t<used;t++) {
+        auto* s=states.prefix(t)+layer;
+        x*=s->alpha[h];
+        #pragma unroll
+        for(int k=0;k<N;k++) x+=s->matrix[(h*N+k)*V+v]*s->x[Q+(h*N+k)*K+j%K];
+    }
+    a->matrix[j]=x;
 }
 // A separate inbox per token keeps sequence counters and ping-pong payloads
 // independent; grid.x remains the peer stripe count for exchange().
@@ -55,12 +111,20 @@ __device__ __forceinline__ void verify_tile_rows(const U* a,const float* x,float
 #elif defined(NEMO_VERIFY_W4)
     constexpr int unroll_k=M==2?8:M<=4?6:1;
 #else
-    constexpr int unroll_k=M<=4?6:M<=6?4:1;
+#ifndef NEMO_VERIFY_UNROLL
+#define NEMO_VERIFY_UNROLL 6
+#endif
+    constexpr int unroll_k=M<=4?NEMO_VERIFY_UNROLL:M<=6?4:1;
 #endif
     #pragma unroll unroll_k
     for(int tile=0;tile<K/128;++tile) {
         int j=tile*32+lane;
+#ifdef NEMO_VERIFY_STREAM
+        auto raw=__builtin_nontemporal_load(reinterpret_cast<const unsigned long long*>(a+r*K)+j);
+        ushort4 w=__builtin_bit_cast(ushort4,raw);
+#else
         ushort4 w=reinterpret_cast<const ushort4*>(a+r*K)[j];
+#endif
         float a0=bf(w.x),a1=bf(w.y),a2=bf(w.z),a3=bf(w.w);
         #pragma unroll
         for(int t=0;t<M;t++) if(t<m) {
@@ -97,6 +161,29 @@ __device__ void verify_exact(const U* a,const float* x,float* y) {
     if constexpr(Waves==8) verify_tile_rows<K,Activate,M>(a,x,y,M,blockIdx.x);
     else verify_tile_rows<K,Activate,M>(a+size_t(base)*K,x,y+base,M,0);
 }
+// Larger activation slabs are not needed for the LM head. Each wave computes
+// one exact vocabulary row and retains the original dot-product ordering.
+template<int M,int Uroll>
+__device__ void verify_head(const U* a,Scratch* rows) {
+    int r=blockIdx.x*8+threadIdx.x/32,lane=threadIdx.x%32;
+    float sum[M]={};
+    #pragma unroll Uroll
+    for(int k=0;k<D/128;k++) {
+        int j=k*32+lane;
+        auto w=reinterpret_cast<const ushort4*>(a+r*D)[j];
+        float a0=bf(w.x),a1=bf(w.y),a2=bf(w.z),a3=bf(w.w);
+        #pragma unroll
+        for(int t=0;t<M;t++) {
+            auto v=reinterpret_cast<const float4*>(rows[t].x)[j];
+            sum[t]+=a0*v.x+a1*v.y+a2*v.z+a3*v.w;
+        }
+    }
+    #pragma unroll
+    for(int t=0;t<M;t++) {
+        float score=wave_sum32(sum[t]);
+        if(!lane) rows[t].logits[r]=score;
+    }
+}
 // Two output rows per wave: reuse all M activation loads without changing
 // the reduction tree. Issue the second row in the same eight-row slab.
 template<int K,bool Activate,int M>
@@ -132,6 +219,13 @@ __device__ void verify_pair(const U* a,const float* x,float* y) {
 }
 template<int K,bool Activate=false>
 inline void launch_verify(int blocks,const U* a,const float* x,float* y,int m) {
+    if(m==16 && std::getenv("NEMO_PROMPT_MV")) {
+        const int shape=std::atoi(std::getenv("NEMO_PROMPT_MV"));
+        if(shape==4) NEMO_LAUNCH((prompt_tile<K,Activate,4,4>),blocks,256,a,x,y);
+        else if(shape==8) NEMO_LAUNCH((prompt_tile<K,Activate,8,2>),blocks,256,a,x,y);
+        else NEMO_LAUNCH((prompt_mv<K,Activate>),blocks,256,a,x,y);
+        return;
+    }
     if(m<=4 && std::getenv("NEMO_VERIFY_PAIR")) {
         if(m==2) NEMO_LAUNCH((verify_pair<K,Activate,2>),blocks,128,a,x,y);
         else if(m==3) NEMO_LAUNCH((verify_pair<K,Activate,3>),blocks,128,a,x,y);
@@ -155,7 +249,8 @@ inline void launch_verify(int blocks,const U* a,const float* x,float* y,int m) {
 // shortcut while the other CTAs finish the shared expert's down projection.
 template<int K,int M>
 __device__ __forceinline__ void shared_tile(const U* a,const float* x,float* y,int m,int block) {
-    if constexpr(M) verify_tile_rows<K,false,M>(a,x,y,M,block);
+    if constexpr(M==16) prompt_block<K,false,8,2>(a,x,y,block);
+    else if constexpr(M) verify_tile_rows<K,false,M>(a,x,y,M,block);
     else verify_tile<K>(a,x,y,m,block);
 }
 template<int M>
@@ -172,6 +267,7 @@ inline void launch_shared(Scratch* rows,int m,const U* w2,const U* gate,const U*
     else if(m==4) NEMO_LAUNCH(verify_shared<4>,blocks,256,rows,m,w2,gate,down);
     else if(m==5) NEMO_LAUNCH(verify_shared<5>,blocks,256,rows,m,w2,gate,down);
     else if(m==6) NEMO_LAUNCH(verify_shared<6>,blocks,256,rows,m,w2,gate,down);
+    else if(m==16 && std::getenv("NEMO_SHARED8")) NEMO_LAUNCH(verify_shared<16>,blocks,256,rows,m,w2,gate,down);
     else NEMO_LAUNCH(verify_shared<0>,blocks,256,rows,m,w2,gate,down);
 }
 // Issue the independent gate and down projection in the same grid as the

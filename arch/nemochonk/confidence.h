@@ -22,7 +22,7 @@ __device__ __forceinline__ void reduce(Summary* parts) {
     }
 }
 
-__device__ void confidence_local(const float* logits,float* scores,int rank,int rows) {
+__device__ void confidence_local(const float* logits,float* scores,int rank,int rows,const int* map) {
     __shared__ Summary parts[256];
     int t=threadIdx.x, first=blockIdx.x*1024+t;
     float x[4],peak=-INFINITY;
@@ -37,7 +37,7 @@ __device__ void confidence_local(const float* logits,float* scores,int rank,int 
     float mass=0;
     #pragma unroll
     for(int k=0;k<4;k++) mass+=x[k]==peak ? 1.f : expf(x[k]-peak);
-    parts[t]={peak,float(id+rows*rank),mass};
+    parts[t]={peak,float(map?map[id]:id+rows*rank),mass};
     reduce<256>(parts);
     if(!t) {
         int j=3*blockIdx.x;
@@ -70,8 +70,8 @@ __device__ void exchange_confidence_global(const float* scores,int rank,Inbox* l
 }
 } // namespace confidence_detail
 
-inline void launch_confidence(Scratch* b,int i,Inbox* local,Inbox* remote,int rows) {
-    NEMO_LAUNCH(confidence_detail::confidence_local,rows/1024,256,b->logits,b->scores,i,rows);
+inline void launch_confidence(Scratch* b,int i,Inbox* local,Inbox* remote,int rows,const int* map) {
+    NEMO_LAUNCH(confidence_detail::confidence_local,rows/1024,256,b->logits,b->scores,i,rows,map);
     NEMO_LAUNCH(confidence_detail::exchange_confidence_global,1,256,b->scores,i,local,remote,b->peer,rows/1024);
 }
 } // namespace nemo::gpu

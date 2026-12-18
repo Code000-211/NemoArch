@@ -147,6 +147,7 @@ struct Rank {
     bool mtp=false;
     int draft_rows=131072;
     U* draft_matrix=nullptr;
+    int* draft_map=nullptr;
     Scratch* verify_rows=nullptr;
     std::array<std::array<void*,72>,16> snap{};
     gdp_detail::State* anchors[17]{};
@@ -155,6 +156,7 @@ struct Rank {
         aql.open(id);
         int index=0;
         if(mtp) {
+            if(const char* span=std::getenv("NEMO_PREFILL_ROWS")) max_rows=std::clamp(std::atoi(span),max_rows,16);
             if(const char* span=std::getenv("NEMO_LOOKAHEAD")) max_rows=std::clamp(std::atoi(span),max_rows,16);
             if(const char* span=std::getenv("NEMO_COPY_DEPTH")) max_rows=std::max(max_rows,1+std::clamp(std::atoi(span),0,5));
             check(hipMalloc(&verify_rows,sizeof(Scratch)*max_rows));
@@ -193,6 +195,7 @@ struct Rank {
             for(auto ptr:anchors) release(ptr);
             release(verify_rows);
             release(draft_matrix);
+            release(draft_map);
         }
 #endif
         for(auto ptr:states) release(ptr);
@@ -293,6 +296,12 @@ struct Rank {
             draft_rows=vocab/2;
             if(vocab!=262144) {
                 size_t bytes=size_t(draft_rows)*D*sizeof(U);
+                if(std::getenv("NEMO_PROMPT_VOCAB")) {
+                    check(hipMalloc(&draft_map,sizeof(int)*draft_rows));
+                    std::vector<int> ids(draft_rows);
+                    for(int j=0;j<draft_rows;j++) ids[j]=id*draft_rows+j;
+                    check(hipMemcpy(draft_map,ids.data(),ids.size()*sizeof(int),hipMemcpyHostToDevice));
+                }
                 check(hipMalloc(&draft_matrix,bytes));
                 check(hipMemcpy(draft_matrix,reinterpret_cast<const char*>(w.at("output.weight").data)+id*bytes,bytes,hipMemcpyHostToDevice));
             }

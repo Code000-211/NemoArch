@@ -19,6 +19,32 @@ __device__ void draft_inputs(const U* embeddings,const int* input,const float* t
         normalize(concat,nullptr,norm_e,nullptr,concat,D);
     } else normalize(target,nullptr,norm_h,nullptr,concat+D,D);
 }
+// Prompt row t consumes embedding t and target t-1. The preceding block's
+// last target remains in the persistent scratch until all rows have read it.
+__device__ void prompt_inputs(Scratch* rows,const Scratch* prev,const U* embeddings,const U* e,const U* h) {
+    int t=blockIdx.y;
+    // Position zero has no shifted cache entry. Supply a defined dummy
+    // activation for its independent projection and discard it at append.
+    draft_inputs(embeddings,rows[t].input,t?rows[t-1].x:(rows[t].input[1]?prev->target:rows[t].x),e,h,rows[t].draft);
+}
+__device__ void prompt_norm(Scratch* rows,const U* gain) {
+    auto& r=rows[blockIdx.x];
+    normalize(r.residual,nullptr,gain,nullptr,r.target,D);
+}
+__device__ void prompt_kv(Scratch* rows,const U* k,const U* v,const U* ik) {
+    auto& s=rows[blockIdx.y];
+    int r=blockIdx.x*8+threadIdx.x/32;
+    auto w=r<256?k:r<512?v:ik;
+    auto y=r<256?s.k:r<512?s.v:s.ik;
+    float val=fixed_dot<D,24>(w,s.target,r%256);
+    if(threadIdx.x%32==0) y[r%256]=val;
+}
+__device__ void prompt_append(Scratch* rows,float* keys,float* vals,float* index,const U* gain,const U* bias) {
+    auto& r=rows[blockIdx.x];
+    int pos=r.input[1]-1;
+    if(pos<0) return;
+    dsa_detail::append(keys,vals,index,r.k,r.v,r.ik,gain,bias,&pos);
+}
 __device__ void draft_pre_norm(const float* residual,const U* attn,const U* shortcut,
                                float* x,float* routed) {
     normalize(residual,nullptr,blockIdx.x?shortcut:attn,nullptr,blockIdx.x?routed:x,D);

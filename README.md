@@ -30,9 +30,15 @@ With a separately obtained checkpoint and two free peer-accessible 32 GiB R9700 
 ```bash
 export MODEL=/absolute/path/to/NemoChonk-Nano-95B-A7B-Preview
 export HIP_VISIBLE_DEVICES=0,1 NEMO_PEER_BLOCKS=3 NEMO_OVERLAP=1 NEMO_GEMV=24x8
-export NEMO_MTP=3 NEMO_DRAFT_VOCAB=65536 NEMO_DRAFT_DEPTH=adaptive
-export NEMO_DRAFT_HYBRID=1 NEMO_DRAFT_STOP=0.90 NEMO_BUDGET_MS=0
+export NEMO_MTP=3 NEMO_DRAFT_VOCAB=49152 NEMO_DRAFT_DEPTH=adaptive
+export NEMO_DRAFT_HYBRID=1 NEMO_DRAFT_STOP=0.93 NEMO_BUDGET_MS=0
+export NEMO_PREFILL_ROWS=16 NEMO_ALIGN_PROMPT=1 NEMO_PROMPT_MV=8
+export NEMO_DSA8=1 NEMO_LOOKUP_CACHE=1
 python3 arch/nemochonk/text.py build-nemo/arch/nemochonk/rad-nemochonk-aql "$MODEL" 128 'The capital of Germany is'
 ```
+
+The C33 profile above batches prompt processing and shifted MTP cache updates in the same AQL chain. It uses up to 16 rows through position 2047 and up to four thereafter. Wider batches allocate more scratch space; set `NEMO_PREFILL_ROWS=1` for serial prefill. The projection kernels preserve FP32 accumulation order. `NEMO_SHARED8=1` optionally extends the DSA projection tiling to shared experts.
+
+For the resident `NEMO_BENCH_PIPE=1` interface, `NEMO_BUCKET_CACHE=1` also retains dispatch tapes for the first four 256-position buckets. Sequence state is reset between requests. Keep the environment fixed throughout the process; unset optional switches to disable them.
 
 The reduced vocabulary applies only to greedy draft proposals. Target verification retains the full BF16 head. Context limit: 8192 tokens. Radiance license and notices are included; model licensing is separate.

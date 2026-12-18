@@ -89,7 +89,10 @@ inline int run_speculative(GpuModel& gpu,std::vector<int> history,int count,int 
                 inputs.push_back(next);ids.push_back(next);
                 if(next==2 || (!lookup && int(ids.size())>=policy.depth(probs))) break;
             }
-            if(!fused) result=gpu.verify_rows(inputs,sample || dump.is_open());
+            // Speculative cache suffixes are masked and overwritten at the
+            // next draft position, exactly like the target's causal KV cache.
+            const bool fill=lookup && !sample && option("NEMO_LOOKUP_CACHE","0")=="1";
+            if(!fused) result=gpu.verify_rows(inputs,sample || dump.is_open(),fill);
             Vec winners;
             if(dump.is_open() && !sample) {
                 for(size_t t=0;t<inputs.size();++t) {
@@ -118,7 +121,7 @@ inline int run_speculative(GpuModel& gpu,std::vector<int> history,int count,int 
             }
             if(keep<0 || keep>n || correction<0 || correction>=262144) throw std::runtime_error("invalid verify decision");
             record(result,keep+(keep && ids[keep-1]==2?0:1));
-            gpu.commit(inputs,keep+1,lookup?0:n);
+            gpu.commit(inputs,keep+1,fill?keep+1:lookup?0:n);
             policy.feedback(keep,n,lookup);
             proposed+=n;accepted+=keep;++groups;
             for(int i=0;i<keep;++i) { emit(ids[i]); if(ids[i]==2) break; }

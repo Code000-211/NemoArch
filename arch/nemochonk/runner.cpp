@@ -84,7 +84,8 @@ int main(int argc, char** argv) try {
             while(in>>id) input.push_back(id);
             if(input.empty() || input.size()+limit-1>8192) throw std::invalid_argument("bad input");
             resident.reset_sequence("peer3overlap");
-            for(size_t j=0;j+1<input.size();++j) resident.step(input[j],false);
+            resident.prompt_vocab(input);
+            resident.prefill(input);
             if(std::getenv("NEMO_MTP")) {
                 nemo::run_speculative(resident,input,limit,number(std::getenv("NEMO_MTP"),5));
                 std::cout<<"end"<<std::endl;
@@ -108,6 +109,7 @@ int main(int argc, char** argv) try {
 #endif
     nemo::GpuModel gpu(ckpt.weights,int(prompt.size())+count-1);
 #ifdef NEMO_AQL
+    gpu.prompt_vocab(prompt);
     const int depth=std::getenv("NEMO_MTP")?number(std::getenv("NEMO_MTP"),5):0;
     if(depth>3 && std::getenv("NEMO_SERIAL_MTP")) throw std::invalid_argument("serial depth exceeds 3");
     int accepted=0,proposed=0;
@@ -144,6 +146,10 @@ int main(int argc, char** argv) try {
         dump.exceptions(std::ios::failbit|std::ios::badbit);
         dump.open(path,std::ios::binary);
     }
+#ifdef NEMO_AQL
+    if(!compare) gpu.prefill(prompt);
+    else
+#endif
     for (size_t i=0;i+1<prompt.size();++i) {
         gpu.step(prompt[i],false);
         if(compare) nemo::forward_hidden(ckpt.weights,prompt[i],state);

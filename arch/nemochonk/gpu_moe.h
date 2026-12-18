@@ -3,6 +3,7 @@
 #include <hip/hip_runtime.h>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include "nemo_chain.h"
 
 namespace nemo::gpu {
@@ -20,10 +21,20 @@ void launch_project_rows(const Expert*, const float*, float*, int, std::size_t);
 #if defined(NEMO_EXPAND) || defined(NEMO_PROJECT)
 namespace moe_detail {
 
-// Each pointer addresses a field of the first Scratch; grid.z selects the token.
+// Keep all routes for a row tile close in dispatch order, even when the
+// same expert occurs at different routing ranks. No route sorting or staging.
+inline bool tile_rows(int m) {
+    static const bool enabled = [] {
+        const char* v = std::getenv("NEMO_MOE_TILE");
+        return v && v[0] == '1' && !v[1];
+    }();
+    return m > 1 && enabled;
+}
+
+// Each pointer addresses a field of the first Scratch.
 template<class T>
-__device__ __forceinline__ T* token_field(T* p, std::size_t stride) {
-    return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(p) + blockIdx.z * stride);
+__device__ __forceinline__ T* token_field(T* p, std::size_t stride, unsigned token) {
+    return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(p) + token * stride);
 }
 
 #ifdef NEMO_TP2
@@ -125,8 +136,8 @@ __device__ __forceinline__ float row_dot(const uint8_t* w, const uint8_t* s,
 }
 
 #ifdef NEMO_EXPAND
-static __device__ void expand(const Expert* experts, const float* latent, float* hidden) {
-    const int id = blockIdx.y, row = blockIdx.x * 4 + threadIdx.x / 32;
+static __device__ void expand_tile(const Expert* experts, const float* latent, float* hidden, unsigned tile) {
+    const int id = blockIdx.y, row = tile * (blockDim.x / 32) + threadIdx.x / 32;
     const int lane = threadIdx.x % 32;
     const Expert& e = experts[id];
     const float v = row_dot<768>(e.w1, e.s1, latent, row, lane);
@@ -136,32 +147,46 @@ static __device__ void expand(const Expert* experts, const float* latent, float*
     }
 }
 
+static __device__ void expand(const Expert* experts, const float* latent, float* hidden) {
+    expand_tile(experts, latent, hidden, blockIdx.x);
+}
+
+template<bool tiled>
 static __device__ void expand_rows(const Expert* experts, const float* latent, float* hidden,
                                    std::size_t stride) {
-    expand(token_field(experts, stride), token_field(latent, stride), token_field(hidden, stride));
+    const unsigned token = tiled ? blockIdx.x : blockIdx.z;
+    expand_tile(token_field(experts, stride, token), token_field(latent, stride, token),
+                token_field(hidden, stride, token), tiled ? blockIdx.z : blockIdx.x);
 }
 #endif
 #ifdef NEMO_PROJECT
 // One workgroup per output, one wave per expert. Keep the final reduction
 // in routing order without atomics or a global intermediate buffer.
-static __device__ void project(const Expert* experts, const float* hidden, float* combined) {
+static __device__ void project_tile(const Expert* experts, const float* hidden, float* combined, unsigned row) {
     __shared__ float terms[10];
     const int id = threadIdx.x / 32, lane = threadIdx.x % 32;
     const Expert& e = experts[id];
-    const float v = row_dot<intermediate>(e.w2, e.s2, hidden + id * intermediate, blockIdx.x, lane);
+    const float v = row_dot<intermediate>(e.w2, e.s2, hidden + id * intermediate, row, lane);
     if (!lane) terms[id] = e.weight * v;
     __syncthreads();
     if (!threadIdx.x) {
         float sum = 0.f;
         #pragma unroll
         for (int i = 0; i < 10; ++i) sum += terms[i];
-        combined[blockIdx.x] = sum;
+        combined[row] = sum;
     }
 }
 
+static __device__ void project(const Expert* experts, const float* hidden, float* combined) {
+    project_tile(experts, hidden, combined, blockIdx.x);
+}
+
+template<bool tiled>
 static __device__ void project_rows(const Expert* experts, const float* hidden, float* combined,
                                     std::size_t stride) {
-    project(token_field(experts, stride), token_field(hidden, stride), token_field(combined, stride));
+    const unsigned token = tiled ? blockIdx.x : blockIdx.z;
+    project_tile(token_field(experts, stride, token), token_field(hidden, stride, token),
+                 token_field(combined, stride, token), tiled ? blockIdx.z : blockIdx.x);
 }
 #endif
 } // namespace moe_detail
@@ -173,7 +198,17 @@ void launch_expand(const Expert* experts, const float* latent, float* hidden) {
 }
 void launch_expand_rows(const Expert* experts, const float* latent, float* hidden,
                         int m, std::size_t stride) {
-    NEMO_LAUNCH(moe_detail::expand_rows, dim3(moe_detail::intermediate / 4, 10, m), 128,
+#ifndef NEMO_EXPAND_WAVES
+#define NEMO_EXPAND_WAVES 4
+#endif
+    constexpr int waves=NEMO_EXPAND_WAVES;
+    static_assert(waves>0 && waves<=16 && moe_detail::intermediate%waves==0);
+    if (moe_detail::tile_rows(m)) {
+        NEMO_LAUNCH(moe_detail::expand_rows<true>, dim3(m, 10, moe_detail::intermediate / waves), 32*waves,
+                    experts, latent, hidden, stride);
+        return;
+    }
+    NEMO_LAUNCH(moe_detail::expand_rows<false>, dim3(moe_detail::intermediate / waves, 10, m), 32*waves,
                 experts, latent, hidden, stride);
 }
 #endif
@@ -183,7 +218,11 @@ void launch_project(const Expert* experts, const float* hidden, float* combined)
 }
 void launch_project_rows(const Expert* experts, const float* hidden, float* combined,
                          int m, std::size_t stride) {
-    NEMO_LAUNCH(moe_detail::project_rows, dim3(768, 1, m), 320, experts, hidden, combined, stride);
+    if (moe_detail::tile_rows(m)) {
+        NEMO_LAUNCH(moe_detail::project_rows<true>, dim3(m, 1, 768), 320, experts, hidden, combined, stride);
+        return;
+    }
+    NEMO_LAUNCH(moe_detail::project_rows<false>, dim3(768, 1, m), 320, experts, hidden, combined, stride);
 }
 #endif
 inline void launch_moe_rows(const Expert* experts, const float* latent, float* hidden,
