@@ -1,0 +1,22 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 200d922..779e2a0 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -369,6 +369,9 @@ endif()
+ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
+   add_subdirectory(libavx)
+ endif()
++if(RAD_BUILD_TESTS)
++  enable_testing()
++endif()
+ add_subdirectory(arch)
+ # spechub: the linear-MTP coupling kernels (--draft-coupling). Built by default; without the flag
+ # no op resolves to its rows.
+@@ -377,7 +380,6 @@ add_subdirectory(plugin/spechub)
+ add_subdirectory(plugin/glm)
+ add_subdirectory(tools)
+ if(RAD_BUILD_TESTS)
+-  enable_testing()
+   add_subdirectory(tests)
+ endif()
+ 
